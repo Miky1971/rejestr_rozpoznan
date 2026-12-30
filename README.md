@@ -6,6 +6,8 @@ Trzy reguły walidacji przy rejestracji rozpoznania (sekcja "Rejestracja rozpozn
 - kodu ICD-10 
 - opisu słownego — zadanie nie wymaga tworzenia nowego pacjenta jako część tej operacji.
 
+**[3-warstwowa: Logika biznesowa — osobna klasa z regułami, oddzielona od HTTP i od bazy **
+**DDD: reguły operują blisko modelu domenowego (Diagnosis, Patient)]**
 # Validator — osobna klasa do walidacji:
 ### public static List<string> Errors(RegisterDiagnosisRequest request, IcdValueSet codes, DateOnly date, DbSet<Patient> patients)
 metoda sprawdzająca cztery reguły naraz (data, kod+system, dokładnie jedno z dwóch pól początku), zwracająca listę błędów
@@ -78,9 +80,12 @@ curl -i -X POST http://localhost:5000/diagnoses -H "Content-Type: application/js
 12. Maksimum błędów naraz (4: data + kod + system + oba pola początku) → 400, wszystkie 4 błędy w jednej odpowiedzi:
 curl -i -X POST http://localhost:5000/diagnoses -H "Content-Type: application/json" -d '{"externalSystemKind":"SysA","externalSymbolPatient":"K-100","pesel":null,"externalSymbolDiagnosis":"REC-DOC-12","dateDiagnosis":"2030-01-01","dateOnset":"2020-01-01","ageOnset":30,"icd10Code":"XYZ99","codingSystem":"SNOMED","icd10Description":"x","clinicalStatus":"Active","confirmationStatus":"Confirmed"}'
 
+**[3-warstwowa: sam endpoint to Prezentacja (punkt wejścia HTTP); wewnątrz wywołuje zapis przez EF Core = Dostęp do danych **
+**CQRS: Command — ta operacja zmienia stan bazy]**
 # Zgłoszenie rozpoznania do rejestru sprawozdawczego...
 // zapytania POST "/diagnoses", async (RegisterDiagnosisRequest req)
 DiagnosisRegistration.Run(context, icdValueSet, app, baseUrl);
+**← Entity Framework Core: `context` to `RegistersDbContext`, tu zapisuje nową diagnozę do bazy**
 
 ### ... i wysłanie raportu o nowo zarejestrowanym rozpoznaniu do atrapy zewnętrznego endpoitu 
 ### zawsze 3 próby: Pierwsze dwie próby odrzuca kodem 503, kolejne 202. 
@@ -88,10 +93,13 @@ DiagnosisRegistration.Run(context, icdValueSet, app, baseUrl);
 // zapytania POST "/external-report", (ExternalReport externalReport)
 ExternalRegistry.Run(app);
 
+**[3-warstwowa: sam endpoint to Prezentacja (punkt wejścia HTTP); wewnątrz czyta dane przez EF Core = Dostęp do danych**
+**CQRS: Query — te operacje nie zmieniają stanu]**
 # Odczyt danych z bazy SQLite: 
 ### wyszukiwanie pacjenta po numerze PESEL albo po numerze kartoteki: 
 // zapytania GET /patient (string? pesel, string? symbol, ExternalSystemKind? system)
 PatientReports.PatientSearch(context, app);
+**← Entity Framework Core: `context.Patients` (LINQ)**
 
 Po PESEL → 200, Katarzyna Zielińska:
 curl -s -i "http://localhost:5000/patient?pesel=85010112345"
@@ -108,6 +116,7 @@ curl -s -i "http://localhost:5000/patient?pesel=00000000000"
 ### odczyt rozpoznań wskazanego pacjenta (z filtrem po statusie klinicznym, sortowaniem po dacie postawienia i stronicowana): 
 // zapytania GET /patient/{patientId}/diagnoses (Guid patientId, ClinicalStatus? status, int page = 1, int pageSize = 20)
 PatientReports.PatientDiagnoses(context, app);
+**← Entity Framework Core: `context.Diagnoses` (LINQ, filtrowanie/sortowanie/stronicowanie)**
 
 Domyślne bez filtra i stronicowania, dla Piotra → 200 (obie diagnozy Piotra):
 curl -s -i "http://localhost:5000/patient/76299a30-b0a8-474d-a771-dd2bcb5e8ea8/diagnoses"
@@ -125,17 +134,23 @@ Status, którego Piotr NIE ma (status=Cured) → 404 (brak danych):
 curl -s -i "http://localhost:5000/patient/76299a30-b0a8-474d-a771-dd2bcb5e8ea8/diagnoses?status=Cured"
 brak danych = 404 (w obu przypadkach, z powodu braku pacjenta lub braku wyników z takim statusem)
 
+**[3-warstwowa: Dostęp do danych świadomie inną technologią (Dapper + surowy SQL) niż przy zapisie (EF Core)**
+** CQRS: Query najczystszy przykład w projekcie, bo inne narzędzie niż do zapisu]**
 # Policz liczbę rozpoznań w podziale na kod ICD-10, malejąco (zapytanie w SQL i drugie połaczenie do BD - dla Dapper'a - using var connectionDB = new SqliteConnection(dbConnectionString);) :
 // zapytanie GET /summary
 PatientReports.SummaryIcd10Code(connectionDB, app);
+**← UWAGA: to NIE jest Entity Framework Core — `connectionDB` to osobne połączenie Dapper (surowy SQL)**
 
 curl -s -i "http://localhost:5000/summary"
 [{"icd10Code":"M54","count":1},{"icd10Code":"K21","count":1},{"icd10Code":"J45","count":1},{"icd10Code":"I10","count":1},{"icd10Code":"E11","count":1}]
 
 
+**[3-warstwowa: sam endpoint to Prezentacja (punkt wejścia HTTP); wewnątrz wykonuje zmianę przez EF Core = Dostęp do danych**
+**CQRS: Command — zmienia stan (status diagnozy)]**
 # Zmiana statusu klinicznego rozpoznania: 
 // zapytania PATCH /diagnoses/{diagnosisId}?newStatus=...
 DiagnosisUpdate.StatusChange(context, app);
+**← Entity Framework Core: `context` zmienia i zapisuje status diagnozy**
 
 Nieistniejące rozpoznanie → 404 :
 curl -s -i -X PATCH "http://localhost:5000/diagnoses/00000000-0000-0000-0000-000000000000?newStatus=Cured"
